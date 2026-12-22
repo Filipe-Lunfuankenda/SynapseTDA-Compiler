@@ -57,7 +57,7 @@ jobs:
           Remove-Item SynapseTDA-Windows-Installer.exe -Force
           Write-Host "[OK] SynapseTDA_App extraído e instalador removido para poupar espaço."
 
-            - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
+      - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
         shell: pwsh
         run: |
           $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
@@ -131,7 +131,6 @@ jobs:
       - name: 6. Libertar Espaço (Apagar EDFs e Motor) e Empacotar output/
         shell: pwsh
         run: |
-          # Apagar ficheiros EDF de entrada e o motor compilado para maximizar disco antes de zipar
           Get-ChildItem -Path "SynapseTDA_App\data" -Filter "*.edf" -ErrorAction SilentlyContinue | Remove-Item -Force
           if (Test-Path "SynapseTDA_App\_core_engine") {
             Remove-Item "SynapseTDA_App\_core_engine" -Recurse -Force
