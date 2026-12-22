@@ -1,0 +1,171 @@
+name: Processador Batch CHB-MIT (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag do Release no repo PÚBLICO (ex: chbmit-lote-1)'
+        required: true
+        default: 'chbmit-lote-1'
+      chbmit_cases:
+        description: 'Casos separados por espaço (ex: chb01 chb02) ou "all"'
+        required: true
+        default: 'chb01'
+      only_seizures:
+        description: 'Baixar apenas ficheiros com crises anotadas?'
+        type: boolean
+        required: true
+        default: true
+      max_files:
+        description: 'Máximo de ficheiros .edf neste lote (0 = sem limite; recomendado 4-6 para não exceder 6h)'
+        required: true
+        default: '4'
+
+permissions:
+  contents: write
+
+jobs:
+  run_chbmit_batch:
+    name: Descarregar CHB-MIT & Processar no SynapseTDA (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Verificar Espaço em Disco Inicial
+        shell: pwsh
+        run: |
+          $drive = (Get-Location).Drive.Name
+          $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
+          Write-Host "[INFO] Drive atual: ${drive}:\ | Espaço livre inicial: $freeGB GB"
+
+      - name: 2. Baixar o Executável Windows Mais Recente do Repo Privado
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          gh release download `
+            --repo Filipe-Lunfuankenda/analise-topologica-sinais-cerebrais `
+            --pattern "SynapseTDA-Windows-Installer.exe" `
+            --dir .
+
+      - name: 3. Extrair Silenciosamente o Instalador SFX (7z)
+        shell: pwsh
+        run: |
+          7z x SynapseTDA-Windows-Installer.exe -y | Out-Null
+          if (-not (Test-Path "SynapseTDA_App\Executar_SynapseTDA.bat")) {
+            Write-Error "Estrutura SynapseTDA_App não encontrada após extração!"
+            exit 1
+          }
+          Remove-Item SynapseTDA-Windows-Installer.exe -Force
+          Write-Host "[OK] SynapseTDA_App extraído e instalador removido para poupar espaço."
+
+      - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
+          $baseUrl = "https://physionet.org/files/chbmit/1.0.0"
+
+          $listFile = if ("${{ github.event.inputs.only_seizures }}" -eq "true") {
+            "RECORDS-WITH-SEIZURES"
+          } else {
+            "RECORDS"
+          }
+
+          Write-Host "[INFO] A obter lista oficial: $baseUrl/$listFile"
+          $recordsRaw = (Invoke-WebRequest -Uri "$baseUrl/$listFile" -UseBasicParsing).Content
+          $allRecords = $recordsRaw -split "`r?`n" | Where-Object { $_.Trim() -ne "" }
+
+          $casesInput = "${{ github.event.inputs.chbmit_cases }}".Trim()
+          if ($casesInput -eq "all") {
+            $selectedRecords = $allRecords
+          } else {
+            $caseList = $casesInput -split "\s+"
+            $selectedRecords = $allRecords | Where-Object {
+              $rec = $_
+              $caseList | Where-Object { $rec.StartsWith("$_/") }
+            }
+          }
+
+          $maxFiles = [int]"${{ github.event.inputs.max_files }}"
+          if ($maxFiles -gt 0 -and $selectedRecords.Count -gt $maxFiles) {
+            Write-Host "[INFO] A limitar lote aos primeiros $maxFiles de $($selectedRecords.Count) ficheiros."
+            $selectedRecords = $selectedRecords | Select-Object -First $maxFiles
+          }
+
+          $drive = (Get-Location).Drive.Name
+          $downloaded = 0
+
+          foreach ($relPath in $selectedRecords) {
+            $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
+            if ($freeGB -lt 4.0) {
+              Write-Warning "[TRAVÃO DE DISCO] Espaço livre caiu para $freeGB GB (< 4 GB). A parar downloads para garantir espaço para o output/!"
+              break
+            }
+
+            $fileName = Split-Path $relPath -Leaf
+            $destPath = Join-Path $dataDir $fileName
+            $fileUrl  = "$baseUrl/$relPath"
+
+            Write-Host "[$($downloaded + 1)/$($selectedRecords.Count)] A baixar $relPath (Livre: $freeGB GB)..."
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o "$destPath" "$fileUrl"
+            if ($LASTEXITCODE -eq 0) {
+              $downloaded++
+            } else {
+              Write-Warning "Falha ao baixar $relPath (código $LASTEXITCODE). A continuar..."
+              if (Test-Path $destPath) { Remove-Item $destPath -Force }
+            }
+          }
+
+          Write-Host "[RESUMO] Total de ficheiros EDF em data/: $downloaded"
+          if ($downloaded -eq 0) {
+            Write-Error "Nenhum ficheiro EDF foi descarregado!"
+            exit 1
+          }
+
+      - name: 5. Executar o Motor SynapseTDA (.bat)
+        shell: cmd
+        env:
+          SYNAPSETDA_CI_KEY: ${{ secrets.SYNAPSETDA_CI_KEY }}
+        run: |
+          cd SynapseTDA_App
+          echo. | call Executar_SynapseTDA.bat
+
+      - name: 6. Libertar Espaço (Apagar EDFs e Motor) e Empacotar output/
+        shell: pwsh
+        run: |
+          # Apagar ficheiros EDF de entrada e o motor compilado para maximizar disco antes de zipar
+          Get-ChildItem -Path "SynapseTDA_App\data" -Filter "*.edf" -ErrorAction SilentlyContinue | Remove-Item -Force
+          if (Test-Path "SynapseTDA_App\_core_engine") {
+            Remove-Item "SynapseTDA_App\_core_engine" -Recurse -Force
+          }
+
+          $outDir = "SynapseTDA_App\output"
+          $files = Get-ChildItem -Path $outDir -Recurse -File | Where-Object { $_.Name -ne "_RESULTADOS_AQUI.txt" }
+          Write-Host "[INFO] Ficheiros gerados em output/: $($files.Count)"
+
+          if ($files.Count -eq 0) {
+            Write-Error "A pasta output/ está vazia! Verifica o log do Passo 5."
+            exit 1
+          }
+
+          mkdir release_assets -Force | Out-Null
+          $zipBase = "release_assets\SynapseTDA_CHBMIT_Output_${{ github.event.inputs.release_tag }}.zip"
+          7z a -tzip -v1900m "$zipBase" ".\SynapseTDA_App\output\*"
+          Get-ChildItem release_assets | Format-Table Name, Length
+
+      - name: 7. Publicar Pasta output/ no Release do Repositório PÚBLICO
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          gh release view "$tag" --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "[INFO] Release $tag já existe no repo público. A enviar/atualizar ficheiros..."
+            gh release upload "$tag" release_assets\* --repo "${{ github.repository }}" --clobber
+          } else {
+            Write-Host "[INFO] A criar novo Release $tag no repo público..."
+            gh release create "$tag" `
+              --repo "${{ github.repository }}" `
+              --title "Resultados CHB-MIT ($tag)" `
+              --notes "Output completo do SynapseTDA para casos: '${{ github.event.inputs.chbmit_cases }}' | only_seizures=${{ github.event.inputs.only_seizures }} | max_files=${{ github.event.inputs.max_files }}." `
+              release_assets\*
+          }
