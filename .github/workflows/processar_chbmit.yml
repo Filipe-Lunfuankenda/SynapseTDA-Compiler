@@ -57,7 +57,7 @@ jobs:
           Remove-Item SynapseTDA-Windows-Installer.exe -Force
           Write-Host "[OK] SynapseTDA_App extraído e instalador removido para poupar espaço."
 
-      - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
+            - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
         shell: pwsh
         run: |
           $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
@@ -70,8 +70,8 @@ jobs:
           }
 
           Write-Host "[INFO] A obter lista oficial: $baseUrl/$listFile"
-          $recordsRaw = (Invoke-WebRequest -Uri "$baseUrl/$listFile" -UseBasicParsing).Content
-          $allRecords = $recordsRaw -split "`r?`n" | Where-Object { $_.Trim() -ne "" }
+          $allRecords = curl.exe -fsSL "$baseUrl/$listFile" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+          Write-Host "[INFO] Total na lista oficial: $($allRecords.Count)"
 
           $casesInput = "${{ github.event.inputs.chbmit_cases }}".Trim()
           if ($casesInput -eq "all") {
