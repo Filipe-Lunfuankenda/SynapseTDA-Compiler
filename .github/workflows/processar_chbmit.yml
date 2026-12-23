@@ -20,10 +20,6 @@ on:
         description: 'Ficheiros por VM Windows (3 recomendado para ficar ~4h, abaixo do limite de 6h)'
         required: true
         default: '3'
-      max_parallel_vms:
-        description: 'Quantas VMs Windows correr em simultâneo (recomendado 10-15)'
-        required: true
-        default: '12'
 
 permissions:
   contents: write
@@ -51,22 +47,23 @@ jobs:
             --title "CHB-MIT Resultados Completos ($TAG)" \
             --notes "Processamento paralelo Multi-VM pelo SynapseTDA (modo: ${{ github.event.inputs.mode }})."
 
-      - name: Construir Matriz de Lotes a partir do PhysioNet
+      - name: Construir Matriz de Lotes a partir do PhysioNet (S3 Mirror)
         id: plan
         run: |
+          BASE_S3="https://physionet-open.s3.amazonaws.com/chbmit/1.0.0"
+          curl -4 -fsSL --retry 4 --retry-delay 3 "$BASE_S3/RECORDS" -o RECORDS.txt
+          curl -4 -fsSL --retry 4 --retry-delay 3 "$BASE_S3/RECORDS-WITH-SEIZURES" -o RECORDS_SZ.txt
+
           python3 - << 'EOF'
-          import json, os, urllib.request
+          import json, os
           from collections import defaultdict
 
-          base = "https://physionet.org/files/chbmit/1.0.0"
-          def fetch_lines(name):
-              with urllib.request.urlopen(f"{base}/{name}") as r:
-                  return [l.strip() for l in r.read().decode("utf-8").splitlines() if l.strip()]
+          with open("RECORDS.txt", encoding="utf-8") as f:
+              all_records = [l.strip() for l in f if l.strip()]
+          with open("RECORDS_SZ.txt", encoding="utf-8") as f:
+              seizure_records = [l.strip() for l in f if l.strip()]
 
-          all_records = fetch_lines("RECORDS")
-          seizure_records = fetch_lines("RECORDS-WITH-SEIZURES")
           seizure_set = set(seizure_records)
-
           mode = "${{ github.event.inputs.mode }}"
           files_per_vm = max(1, int("${{ github.event.inputs.files_per_vm }}"))
 
@@ -81,8 +78,8 @@ jobs:
                   else:
                       by_case_norm[case].append(rec)
               for case in sorted(set(by_case_sz.keys()) | set(by_case_norm.keys())):
-                  selected.extend(by_case_sz[case][:2])     # até 2 ficheiros com crise
-                  selected.extend(by_case_norm[case][:1])   # 1 ficheiro normal (para FPR/h)
+                  selected.extend(by_case_sz[case][:2])
+                  selected.extend(by_case_norm[case][:1])
           elif mode == "all_seizures":
               selected = seizure_records
           else:
@@ -96,7 +93,6 @@ jobs:
                   "files": ",".join(chunk)
               })
 
-          # Limite do GitHub Actions: máximo 256 jobs numa matriz
           if len(batches) > 256:
               raise SystemExit(f"Demasiados lotes ({len(batches)} > 256). Aumenta files_per_vm!")
 
@@ -143,7 +139,7 @@ jobs:
         shell: pwsh
         run: |
           $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
-          $baseUrl = "https://physionet.org/files/chbmit/1.0.0"
+          $baseUrl = "https://physionet-open.s3.amazonaws.com/chbmit/1.0.0"
           $files = "${{ matrix.batch.files }}" -split ","
           $drive = (Get-Location).Drive.Name
           $downloaded = 0
@@ -205,7 +201,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.event.inputs.release_tag }}"
-          # Pequeno atraso aleatório para evitar colisões se duas VMs acabarem no mesmo segundo
           Start-Sleep -Seconds (Get-Random -Minimum 2 -Maximum 15)
 
           for ($attempt = 1; $attempt -le 4; $attempt++) {
