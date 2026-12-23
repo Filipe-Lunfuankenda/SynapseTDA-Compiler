@@ -1,43 +1,126 @@
-name: Processador Batch CHB-MIT (Windows)
+name: Processador Paralelo Multi-VM CHB-MIT (Windows)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag do Release no repo PÚBLICO (ex: chbmit-lote-1)'
+        description: 'Tag do Release único no repo PÚBLICO (ex: chbmit-completo-v1)'
         required: true
-        default: 'chbmit-lote-1'
-      chbmit_cases:
-        description: 'Casos separados por espaço (ex: chb01 chb02) ou "all"'
+        default: 'chbmit-completo-v1'
+      mode:
+        description: 'Modo de seleção de ficheiros do CHB-MIT'
+        type: choice
         required: true
-        default: 'chb01'
-      only_seizures:
-        description: 'Baixar apenas ficheiros com crises anotadas?'
-        type: boolean
+        default: 'balanced_24_patients'
+        options:
+          - balanced_24_patients
+          - all_seizures
+          - all_records
+      files_per_vm:
+        description: 'Ficheiros por VM Windows (3 recomendado para ficar ~4h, abaixo do limite de 6h)'
         required: true
-        default: true
-      max_files:
-        description: 'Máximo de ficheiros .edf neste lote (0 = sem limite; recomendado 4-6 para não exceder 6h)'
+        default: '3'
+      max_parallel_vms:
+        description: 'Quantas VMs Windows correr em simultâneo (recomendado 10-15)'
         required: true
-        default: '4'
+        default: '12'
 
 permissions:
   contents: write
 
 jobs:
-  run_chbmit_batch:
-    name: Descarregar CHB-MIT & Processar no SynapseTDA (Windows)
-    runs-on: windows-latest
+  # =========================================================================
+  # JOB 1: Planeia os lotes (5 segundos) e cria o Release único sem conflitos
+  # =========================================================================
+  setup_and_plan:
+    name: Planear Lotes & Criar Release Público
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total_batches: ${{ steps.plan.outputs.total_batches }}
 
     steps:
-      - name: 1. Verificar Espaço em Disco Inicial
-        shell: pwsh
+      - name: Criar Release Público (se não existir)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $drive = (Get-Location).Drive.Name
-          $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
-          Write-Host "[INFO] Drive atual: ${drive}:\ | Espaço livre inicial: $freeGB GB"
+          TAG="${{ github.event.inputs.release_tag }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "CHB-MIT Resultados Completos ($TAG)" \
+            --notes "Processamento paralelo Multi-VM pelo SynapseTDA (modo: ${{ github.event.inputs.mode }})."
 
-      - name: 2. Baixar o Executável Windows Mais Recente do Repo Privado
+      - name: Construir Matriz de Lotes a partir do PhysioNet
+        id: plan
+        run: |
+          python3 - << 'EOF'
+          import json, os, urllib.request
+          from collections import defaultdict
+
+          base = "https://physionet.org/files/chbmit/1.0.0"
+          def fetch_lines(name):
+              with urllib.request.urlopen(f"{base}/{name}") as r:
+                  return [l.strip() for l in r.read().decode("utf-8").splitlines() if l.strip()]
+
+          all_records = fetch_lines("RECORDS")
+          seizure_records = fetch_lines("RECORDS-WITH-SEIZURES")
+          seizure_set = set(seizure_records)
+
+          mode = "${{ github.event.inputs.mode }}"
+          files_per_vm = max(1, int("${{ github.event.inputs.files_per_vm }}"))
+
+          selected = []
+          if mode == "balanced_24_patients":
+              by_case_sz = defaultdict(list)
+              by_case_norm = defaultdict(list)
+              for rec in all_records:
+                  case = rec.split("/")[0]
+                  if rec in seizure_set:
+                      by_case_sz[case].append(rec)
+                  else:
+                      by_case_norm[case].append(rec)
+              for case in sorted(set(by_case_sz.keys()) | set(by_case_norm.keys())):
+                  selected.extend(by_case_sz[case][:2])     # até 2 ficheiros com crise
+                  selected.extend(by_case_norm[case][:1])   # 1 ficheiro normal (para FPR/h)
+          elif mode == "all_seizures":
+              selected = seizure_records
+          else:
+              selected = all_records
+
+          batches = []
+          for idx, i in enumerate(range(0, len(selected), files_per_vm), start=1):
+              chunk = selected[i:i + files_per_vm]
+              batches.append({
+                  "id": f"lote_{idx:03d}",
+                  "files": ",".join(chunk)
+              })
+
+          # Limite do GitHub Actions: máximo 256 jobs numa matriz
+          if len(batches) > 256:
+              raise SystemExit(f"Demasiados lotes ({len(batches)} > 256). Aumenta files_per_vm!")
+
+          print(f"[INFO] Modo={mode} | Ficheiros selecionados={len(selected)} | VMs a acordar={len(batches)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(batches)}\n")
+              f.write(f"total_batches={len(batches)}\n")
+          EOF
+
+  # =========================================================================
+  # JOB 2: Acorda múltiplas VMs Windows em paralelo (1 por lote)
+  # =========================================================================
+  process_batch:
+    needs: setup_and_plan
+    name: VM ${{ matrix.batch.id }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        batch: ${{ fromJson(needs.setup_and_plan.outputs.matrix) }}
+
+    steps:
+      - name: 1. Baixar Executável Windows do Repo Privado
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
@@ -46,81 +129,49 @@ jobs:
             --pattern "SynapseTDA-Windows-Installer.exe" `
             --dir .
 
-      - name: 3. Extrair Silenciosamente o Instalador SFX (7z)
+      - name: 2. Extrair Silenciosamente e Libertar Instalador
         shell: pwsh
         run: |
           7z x SynapseTDA-Windows-Installer.exe -y | Out-Null
           if (-not (Test-Path "SynapseTDA_App\Executar_SynapseTDA.bat")) {
-            Write-Error "Estrutura SynapseTDA_App não encontrada após extração!"
+            Write-Error "SynapseTDA_App não encontrado!"
             exit 1
           }
           Remove-Item SynapseTDA-Windows-Installer.exe -Force
-          Write-Host "[OK] SynapseTDA_App extraído e instalador removido para poupar espaço."
 
-      - name: 4. Baixar Ficheiros EDF do CHB-MIT (PhysioNet) para data/
+      - name: 3. Baixar os EDFs Deste Lote para data/
         shell: pwsh
         run: |
           $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
           $baseUrl = "https://physionet.org/files/chbmit/1.0.0"
-
-          $listFile = if ("${{ github.event.inputs.only_seizures }}" -eq "true") {
-            "RECORDS-WITH-SEIZURES"
-          } else {
-            "RECORDS"
-          }
-
-          Write-Host "[INFO] A obter lista oficial: $baseUrl/$listFile"
-          $allRecords = curl.exe -fsSL "$baseUrl/$listFile" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
-          Write-Host "[INFO] Total na lista oficial: $($allRecords.Count)"
-
-          $casesInput = "${{ github.event.inputs.chbmit_cases }}".Trim()
-          if ($casesInput -eq "all") {
-            $selectedRecords = $allRecords
-          } else {
-            $caseList = $casesInput -split "\s+"
-            $selectedRecords = $allRecords | Where-Object {
-              $rec = $_
-              $caseList | Where-Object { $rec.StartsWith("$_/") }
-            }
-          }
-
-          $maxFiles = [int]"${{ github.event.inputs.max_files }}"
-          if ($maxFiles -gt 0 -and $selectedRecords.Count -gt $maxFiles) {
-            Write-Host "[INFO] A limitar lote aos primeiros $maxFiles de $($selectedRecords.Count) ficheiros."
-            $selectedRecords = $selectedRecords | Select-Object -First $maxFiles
-          }
-
+          $files = "${{ matrix.batch.files }}" -split ","
           $drive = (Get-Location).Drive.Name
           $downloaded = 0
 
-          foreach ($relPath in $selectedRecords) {
+          foreach ($relPath in $files) {
             $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
             if ($freeGB -lt 4.0) {
-              Write-Warning "[TRAVÃO DE DISCO] Espaço livre caiu para $freeGB GB (< 4 GB). A parar downloads para garantir espaço para o output/!"
+              Write-Warning "[TRAVÃO DE DISCO] Espaço livre caiu para $freeGB GB (< 4 GB). A parar downloads!"
               break
             }
-
             $fileName = Split-Path $relPath -Leaf
             $destPath = Join-Path $dataDir $fileName
-            $fileUrl  = "$baseUrl/$relPath"
-
-            Write-Host "[$($downloaded + 1)/$($selectedRecords.Count)] A baixar $relPath (Livre: $freeGB GB)..."
-            curl.exe -fsSL --retry 3 --retry-delay 5 -o "$destPath" "$fileUrl"
+            Write-Host "A baixar $relPath (Livre: $freeGB GB)..."
+            curl.exe -fsSL --retry 4 --retry-delay 5 -o "$destPath" "$baseUrl/$relPath"
             if ($LASTEXITCODE -eq 0) {
               $downloaded++
             } else {
-              Write-Warning "Falha ao baixar $relPath (código $LASTEXITCODE). A continuar..."
+              Write-Warning "Falha em $relPath. A continuar..."
               if (Test-Path $destPath) { Remove-Item $destPath -Force }
             }
           }
 
-          Write-Host "[RESUMO] Total de ficheiros EDF em data/: $downloaded"
           if ($downloaded -eq 0) {
-            Write-Error "Nenhum ficheiro EDF foi descarregado!"
+            Write-Error "Nenhum ficheiro descarregado neste lote!"
             exit 1
           }
 
-      - name: 5. Executar o Motor SynapseTDA (.bat)
+      - name: 4. Executar SynapseTDA (.bat)
         shell: cmd
         env:
           SYNAPSETDA_CI_KEY: ${{ secrets.SYNAPSETDA_CI_KEY }}
@@ -128,7 +179,7 @@ jobs:
           cd SynapseTDA_App
           echo. | call Executar_SynapseTDA.bat
 
-      - name: 6. Libertar Espaço (Apagar EDFs e Motor) e Empacotar output/
+      - name: 5. Libertar Disco e Empacotar output/
         shell: pwsh
         run: |
           Get-ChildItem -Path "SynapseTDA_App\data" -Filter "*.edf" -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -138,33 +189,33 @@ jobs:
 
           $outDir = "SynapseTDA_App\output"
           $files = Get-ChildItem -Path $outDir -Recurse -File | Where-Object { $_.Name -ne "_RESULTADOS_AQUI.txt" }
-          Write-Host "[INFO] Ficheiros gerados em output/: $($files.Count)"
-
           if ($files.Count -eq 0) {
-            Write-Error "A pasta output/ está vazia! Verifica o log do Passo 5."
+            Write-Error "Pasta output/ vazia!"
             exit 1
           }
 
           mkdir release_assets -Force | Out-Null
-          $zipBase = "release_assets\SynapseTDA_CHBMIT_Output_${{ github.event.inputs.release_tag }}.zip"
+          $zipBase = "release_assets\SynapseTDA_CHBMIT_${{ matrix.batch.id }}.zip"
           7z a -tzip -v1900m "$zipBase" ".\SynapseTDA_App\output\*"
           Get-ChildItem release_assets | Format-Table Name, Length
 
-      - name: 7. Publicar Pasta output/ no Release do Repositório PÚBLICO
+      - name: 6. Enviar Lote para o Release no Repo PÚBLICO (com Retry)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.event.inputs.release_tag }}"
-          gh release view "$tag" --repo "${{ github.repository }}" 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "[INFO] Release $tag já existe no repo público. A enviar/atualizar ficheiros..."
+          # Pequeno atraso aleatório para evitar colisões se duas VMs acabarem no mesmo segundo
+          Start-Sleep -Seconds (Get-Random -Minimum 2 -Maximum 15)
+
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
             gh release upload "$tag" release_assets\* --repo "${{ github.repository }}" --clobber
-          } else {
-            Write-Host "[INFO] A criar novo Release $tag no repo público..."
-            gh release create "$tag" `
-              --repo "${{ github.repository }}" `
-              --title "Resultados CHB-MIT ($tag)" `
-              --notes "Output completo do SynapseTDA para casos: '${{ github.event.inputs.chbmit_cases }}' | only_seizures=${{ github.event.inputs.only_seizures }} | max_files=${{ github.event.inputs.max_files }}." `
-              release_assets\*
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "[SUCESSO] Lote ${{ matrix.batch.id }} enviado para o Release $tag!"
+              exit 0
+            }
+            Write-Warning "Tentativa $attempt falhou. A aguardar antes de tentar novamente..."
+            Start-Sleep -Seconds (10 * $attempt)
           }
+          Write-Error "Falha ao enviar ${{ matrix.batch.id }} após 4 tentativas."
+          exit 1
