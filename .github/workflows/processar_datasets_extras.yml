@@ -1,0 +1,395 @@
+name: Processador Multi-VM Datasets Extras (Windows)
+
+# Sem opções: é só clicar em "Run workflow".
+# Abrange: Siena (epilepsia adulta), CAP Sleep, Sleep-EDF, EEGMMIDB (BCI),
+# UCD (PSG + Holter ECG), BBBD (BDF), OpenNeuro ds007615 (VHDR),
+# OpenNeuro ds000248 (FIF/MEG) e ds003775 (resting-state EDF).
+# Ficheiros pesados (noite inteira / 512 Hz / 2048 Hz): 1 por VM.
+# Ficheiros leves (EEGMMIDB, BBBD, resting, Holter): vários por VM.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: datasets-extras-v1
+
+jobs:
+  # =========================================================================
+  # JOB 1: Cria o Release, baixa RECORDS/resumos/diagnósticos de cada dataset
+  # (metadados), publica-os no Release e constrói a matriz de lotes.
+  # =========================================================================
+  setup_and_plan:
+    name: Planear Lotes, Metadados & Criar Release Público
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total_batches: ${{ steps.plan.outputs.total_batches }}
+
+    steps:
+      - name: Criar Release Público (se não existir)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+          gh release create "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --title "Datasets Extras Resultados ($RELEASE_TAG)" \
+            --notes "Processamento paralelo Multi-VM pelo SynapseTDA: Siena, CAP, Sleep-EDF, EEGMMIDB, UCD, BBBD (BDF), VHDR, FIF/MEG e resting-state."
+
+      - name: Construir Matriz de Lotes e Pacote de Metadados
+        id: plan
+        run: |
+          python3 - << 'EOF'
+          import json, os, urllib.request, zipfile
+          import xml.etree.ElementTree as ET
+          from collections import defaultdict
+
+          PN = "https://physionet-open.s3.amazonaws.com"
+          ON = "https://s3.amazonaws.com/openneuro.org"
+          NM = "https://data.nemar.org/nm001448/v1.0.0"
+
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "SynapseTDA-CI"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return r.read()
+
+          def fetch_text(url):
+              return fetch(url).decode("utf-8", "replace")
+
+          def s3_keys(bucket_url, prefix, max_keys=1000):
+              url = f"{bucket_url}?list-type=2&prefix={prefix}&max-keys={max_keys}"
+              root = ET.fromstring(fetch(url))
+              ns = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
+              return [e.find("s:Key", ns).text for e in root.findall("s:Contents", ns)]
+
+          batches = []
+          counters = defaultdict(int)
+          def add_batch(dataset, files):
+              counters[dataset] += 1
+              batches.append({
+                  "id": f"{dataset}_{counters[dataset]:03d}",
+                  "dataset": dataset,
+                  "files": files,  # lista de {"url":..., "name":...}
+              })
+
+          def chunked(dataset, files, per_vm):
+              for i in range(0, len(files), per_vm):
+                  add_batch(dataset, files[i:i + per_vm])
+
+          meta = {}  # caminho no zip -> bytes
+          def add_meta(path, url, required=False):
+              try:
+                  meta[path] = fetch(url)
+                  print(f"[META] {path} ({len(meta[path])} bytes)")
+              except Exception as e:
+                  print(f"[META-AVISO] Falha em {url}: {e}")
+                  if required:
+                      raise
+
+          # -----------------------------------------------------------------
+          # 1) SIENA — epilepsia adulta, 41 EDF, 512 Hz, multi-hora: 1/VM
+          # -----------------------------------------------------------------
+          base = f"{PN}/siena-scalp-eeg/1.0.0"
+          records = [l.strip() for l in fetch_text(f"{base}/RECORDS").splitlines() if l.strip()]
+          add_meta("siena/RECORDS", f"{base}/RECORDS", required=True)
+          add_meta("siena/subject_info.csv", f"{base}/subject_info.csv")
+          for case in sorted({r.split("/")[0] for r in records}):
+              add_meta(f"siena/{case}/Seizures-list-{case}.txt",
+                       f"{base}/{case}/Seizures-list-{case}.txt")
+          chunked("siena", [{"url": f"{base}/{r}", "name": r.split("/")[-1]} for r in records], 1)
+          print(f"[INFO] Siena: {len(records)} ficheiros, 1/VM")
+
+          # -----------------------------------------------------------------
+          # 2) CAP SLEEP — noite inteira: 1/VM. Subconjunto por diagnóstico.
+          # -----------------------------------------------------------------
+          base = f"{PN}/capslpdb/1.0.0"
+          records = [l.strip() for l in fetch_text(f"{base}/RECORDS").splitlines() if l.strip()]
+          add_meta("cap/RECORDS", f"{base}/RECORDS", required=True)
+          quotas = {"nfle": 10, "n": 8, "ins": 4, "rbd": 4, "sdb": 4,
+                    "narco": 3, "plm": 3, "brux": 2}
+          def cap_group(name):
+              for g in sorted(quotas, key=len, reverse=True):
+                  if name.startswith(g):
+                      return g
+              return None
+          selected, seen = [], defaultdict(int)
+          for r in records:
+              g = cap_group(r)
+              if g and seen[g] < quotas[g]:
+                  selected.append(r); seen[g] += 1
+          for r in selected:
+              add_meta(f"cap/{r[:-4]}.txt", f"{base}/{r[:-4]}.txt")
+          chunked("cap", [{"url": f"{base}/{r}", "name": r} for r in selected], 1)
+          print(f"[INFO] CAP: {len(selected)} ficheiros {dict(seen)}, 1/VM")
+
+          # -----------------------------------------------------------------
+          # 3) SLEEP-EDF EXPANDED — noite inteira, 100 Hz: 1/VM (12 SC + 8 ST)
+          # -----------------------------------------------------------------
+          base = f"{PN}/sleep-edfx/1.0.0"
+          add_meta("sleep-edfx/SC-subjects.xls", f"{base}/SC-subjects.xls")
+          add_meta("sleep-edfx/ST-subjects.xls", f"{base}/ST-subjects.xls")
+          sleep_files = []
+          for folder, quota in [("sleep-cassette", 12), ("sleep-telemetry", 8)]:
+              keys = s3_keys(PN, f"sleep-edfx/1.0.0/{folder}/")
+              psg = sorted(k for k in keys if k.endswith("-PSG.edf"))[:quota]
+              for k in psg:
+                  sleep_files.append({"url": f"{PN}/{k}", "name": k.split("/")[-1]})
+                  hyp = [h for h in keys if h.endswith("-Hypnogram.edf")
+                         and h.split("/")[-1][:6] == k.split("/")[-1][:6]]
+                  for h in hyp[:1]:
+                      add_meta(f"sleep-edfx/{h.split('/')[-1]}", f"{PN}/{h}")
+          chunked("sleepedf", sleep_files, 1)
+          print(f"[INFO] Sleep-EDF: {len(sleep_files)} ficheiros, 1/VM")
+
+          # -----------------------------------------------------------------
+          # 4) EEGMMIDB — BCI, 1-2 min, 64 canais: 28/VM (20 sujeitos x 14)
+          #    Evita S088/S089/S092/S100 (anotações defeituosas).
+          # -----------------------------------------------------------------
+          base = f"{PN}/eegmmidb/1.0.0"
+          records = [l.strip() for l in fetch_text(f"{base}/RECORDS").splitlines() if l.strip()]
+          add_meta("eegmmidb/RECORDS", f"{base}/RECORDS", required=True)
+          bad = {"S088", "S089", "S092", "S100"}
+          subjects = []
+          for r in records:
+              s = r.split("/")[0]
+              if s not in bad and s not in subjects:
+                  subjects.append(s)
+          subjects = subjects[:20]
+          sel = [r for r in records if r.split("/")[0] in subjects]
+          chunked("eegmmidb",
+                  [{"url": f"{base}/{r}", "name": r.split("/")[-1]} for r in sel], 28)
+          print(f"[INFO] EEGMMIDB: {len(sel)} ficheiros ({len(subjects)} sujeitos), 28/VM")
+
+          # -----------------------------------------------------------------
+          # 5) UCD — Holter ECG 3 canais: 2/VM (25) + PSG .rec: 1/VM (8)
+          # -----------------------------------------------------------------
+          base = f"{PN}/ucddb/1.0.0"
+          records = [l.strip() for l in fetch_text(f"{base}/RECORDS").splitlines() if l.strip()]
+          add_meta("ucd/RECORDS", f"{base}/RECORDS", required=True)
+          add_meta("ucd/SubjectDetails.xls", f"{base}/SubjectDetails.xls")
+          lifecard = [r for r in records if r.endswith("_lifecard.edf")]
+          recs = [r for r in records if r.endswith(".rec")][:8]
+          for r in lifecard + recs:
+              stem = r.replace("_lifecard.edf", "").replace(".rec", "")
+              add_meta(f"ucd/{stem}_stage.txt", f"{base}/{stem}_stage.txt")
+              add_meta(f"ucd/{stem}_respevt.txt", f"{base}/{stem}_respevt.txt")
+          chunked("ucd_ecg", [{"url": f"{base}/{r}", "name": r} for r in lifecard], 2)
+          # .rec tem conteúdo EDF: renomeia na VM para .edf
+          chunked("ucd_psg", [{"url": f"{base}/{r}", "name": r[:-4] + ".edf"} for r in recs], 1)
+          print(f"[INFO] UCD: {len(lifecard)} Holter ECG (2/VM) + {len(recs)} PSG (1/VM)")
+
+          # -----------------------------------------------------------------
+          # 6) BBBD — BDF BioSemi 64 canais 128 Hz: 8/VM (24 sujeitos x 2)
+          #    Listagem via API JSON de diretórios do NEMAR.
+          # -----------------------------------------------------------------
+          add_meta("bbbd/participants.tsv", f"{NM}/participants.tsv")
+          add_meta("bbbd/dataset_description.json", f"{NM}/dataset_description.json")
+          add_meta("bbbd/README.md", f"{NM}/README.md")
+          root = json.loads(fetch_text(f"{NM}/"))
+          subs = [c["name"] for c in root["children"]
+                  if c["kind"] == "dir" and c["name"].startswith("sub-")][:24]
+          bdf_files = []
+          for sub in subs:
+              try:
+                  sessions = json.loads(fetch_text(f"{NM}/{sub}/"))
+                  ses = [c["name"] for c in sessions["children"]
+                         if c["name"].startswith("ses-")][0]
+                  eeg = json.loads(fetch_text(f"{NM}/{sub}/{ses}/eeg/"))
+                  names = [c["name"] for c in eeg["children"]
+                           if c["name"].endswith(".bdf")][:2]
+                  for n in names:
+                      bdf_files.append({"url": f"{NM}/{sub}/{ses}/eeg/{n}", "name": n})
+              except Exception as e:
+                  print(f"[AVISO] BBBD {sub}: {e}")
+          chunked("bbbd_bdf", bdf_files, 8)
+          print(f"[INFO] BBBD BDF: {len(bdf_files)} ficheiros, 8/VM")
+
+          # -----------------------------------------------------------------
+          # 7) VHDR BrainVision ds007615 — 2048 Hz, trio .eeg/.vhdr/.vmrk:
+          #    1 sujeito/VM (rest olhos fechados + abertos), 8 sujeitos.
+          # -----------------------------------------------------------------
+          add_meta("ds007615/participants.tsv", f"{ON}/ds007615/participants.tsv")
+          add_meta("ds007615/dataset_description.json", f"{ON}/ds007615/dataset_description.json")
+          for i in range(1, 9):
+              sub = f"sub-{i:02d}"
+              files = []
+              for task in ["task-rest_acq-ec", "task-rest_acq-eo"]:
+                  for ext in ["eeg", "vhdr", "vmrk"]:
+                      name = f"{sub}_{task}_eeg.{ext}"
+                      files.append({"url": f"{ON}/ds007615/{sub}/eeg/{name}", "name": name})
+              add_batch("vhdr", files)
+          print("[INFO] VHDR ds007615: 8 sujeitos, 1/VM")
+
+          # -----------------------------------------------------------------
+          # 8) FIF/MEG ds000248 — audiovisual + sala vazia: 1 VM
+          # -----------------------------------------------------------------
+          add_meta("ds000248/dataset_description.json", f"{ON}/ds000248/dataset_description.json")
+          add_batch("fif_meg", [
+              {"url": f"{ON}/ds000248/sub-01/meg/sub-01_task-audiovisual_run-01_meg.fif",
+               "name": "sub-01_task-audiovisual_run-01_meg.fif"},
+              {"url": f"{ON}/ds000248/sub-emptyroom/ses-19210819/meg/sub-emptyroom_ses-19210819_task-noise_meg.fif",
+               "name": "sub-emptyroom_ses-19210819_task-noise_meg.fif"},
+          ])
+          print("[INFO] FIF/MEG ds000248: 2 ficheiros, 1 VM")
+
+          # -----------------------------------------------------------------
+          # 9) Resting-state ds003775 — EDF 4 min 64 canais: 4/VM (16 ficheiros)
+          #    (os .set limpos não estão no S3 público; raw é EDF)
+          # -----------------------------------------------------------------
+          add_meta("ds003775/participants.tsv", f"{ON}/ds003775/participants.tsv")
+          add_meta("ds003775/dataset_description.json", f"{ON}/ds003775/dataset_description.json")
+          keys = s3_keys(ON, "ds003775/")
+          edfs = sorted(k for k in keys if k.endswith("_eeg.edf"))[:16]
+          chunked("resting",
+                  [{"url": f"{ON}/{k}", "name": k.split("/")[-1]} for k in edfs], 4)
+          print(f"[INFO] Resting ds003775: {len(edfs)} ficheiros, 4/VM")
+
+          # -----------------------------------------------------------------
+          # Manifesto + zip de metadados + matriz
+          # -----------------------------------------------------------------
+          if len(batches) > 256:
+              raise SystemExit(f"Demasiados lotes ({len(batches)} > 256).")
+          manifest = {"release_tag": os.environ.get("RELEASE_TAG", ""),
+                      "total_batches": len(batches),
+                      "batches": batches}
+          meta["MANIFESTO_LOTES.json"] = json.dumps(manifest, indent=2).encode()
+          with zipfile.ZipFile("metadados_datasets.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for path, data in sorted(meta.items()):
+                  z.writestr(path, data)
+          total_files = sum(len(b["files"]) for b in batches)
+          print(f"[INFO] TOTAL: {len(batches)} VMs, {total_files} ficheiros de dados, "
+                f"{len(meta)} ficheiros de metadados")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(batches)}\n")
+              f.write(f"total_batches={len(batches)}\n")
+          EOF
+
+      - name: Publicar Metadados (RECORDS, resumos, diagnósticos) no Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" metadados_datasets.zip \
+            --repo "${{ github.repository }}" --clobber
+
+  # =========================================================================
+  # JOB 2: VMs Windows em paralelo (1 por lote), no máximo 12 de cada vez
+  # =========================================================================
+  process_batch:
+    needs: setup_and_plan
+    name: VM ${{ matrix.batch.id }}
+    runs-on: windows-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        batch: ${{ fromJson(needs.setup_and_plan.outputs.matrix) }}
+
+    steps:
+      - name: 1. Baixar Executável Windows do Repo Privado
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          gh release download `
+            --repo Filipe-Lunfuankenda/analise-topologica-sinais-cerebrais `
+            --pattern "SynapseTDA-Windows-Installer.exe" `
+            --dir .
+
+      - name: 2. Extrair Silenciosamente e Libertar Instalador
+        shell: pwsh
+        run: |
+          7z x SynapseTDA-Windows-Installer.exe -y | Out-Null
+          if (-not (Test-Path "SynapseTDA_App\Executar_SynapseTDA.bat")) {
+            Write-Error "SynapseTDA_App não encontrado!"
+            exit 1
+          }
+          Remove-Item SynapseTDA-Windows-Installer.exe -Force
+          New-Item -ItemType Directory -Force "SynapseTDA_App\data" | Out-Null
+          New-Item -ItemType Directory -Force "SynapseTDA_App\output" | Out-Null
+
+      - name: 3. Baixar os Ficheiros Deste Lote para data/
+        shell: pwsh
+        env:
+          BATCH_FILES: ${{ toJson(matrix.batch.files) }}
+        run: |
+          $dataDir = Join-Path (Get-Location) "SynapseTDA_App\data"
+          $files = $env:BATCH_FILES | ConvertFrom-Json
+          $drive = (Get-Location).Drive.Name
+          $downloaded = 0
+
+          foreach ($f in $files) {
+            $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
+            if ($freeGB -lt 4.0) {
+              Write-Warning "[TRAVÃO DE DISCO] Espaço livre caiu para $freeGB GB (< 4 GB). A parar downloads!"
+              break
+            }
+            $destPath = Join-Path $dataDir $f.name
+            Write-Host "A baixar $($f.name) (Livre: $freeGB GB)..."
+            curl.exe -fsSL --retry 4 --retry-delay 5 -o "$destPath" "$($f.url)"
+            if ($LASTEXITCODE -eq 0) {
+              $downloaded++
+            } else {
+              Write-Warning "Falha em $($f.name). A continuar..."
+              if (Test-Path $destPath) { Remove-Item $destPath -Force }
+            }
+          }
+
+          if ($downloaded -eq 0) {
+            Write-Error "Nenhum ficheiro descarregado neste lote!"
+            exit 1
+          }
+          Get-ChildItem $dataDir | Format-Table Name, Length
+
+      - name: 4. Executar SynapseTDA (.bat)
+        shell: cmd
+        env:
+          SYNAPSETDA_CI_KEY: ${{ secrets.SYNAPSETDA_CI_KEY }}
+        run: |
+          cd SynapseTDA_App
+          echo. | call Executar_SynapseTDA.bat
+
+      - name: 5. Libertar Disco e Empacotar output/
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path "SynapseTDA_App\data" -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+          if (Test-Path "SynapseTDA_App\_core_engine") {
+            Remove-Item "SynapseTDA_App\_core_engine" -Recurse -Force
+          }
+
+          $outDir = "SynapseTDA_App\output"
+          $files = Get-ChildItem -Path $outDir -Recurse -File |
+            Where-Object { $_.Name -ne "_RESULTADOS_AQUI.txt" }
+          if ($files.Count -eq 0) {
+            Write-Error "Pasta output/ vazia!"
+            exit 1
+          }
+
+          mkdir release_assets -Force | Out-Null
+          $zipBase = "release_assets\SynapseTDA_${{ matrix.batch.id }}.zip"
+          7z a -tzip -v1900m "$zipBase" ".\SynapseTDA_App\output\*"
+          Get-ChildItem release_assets | Format-Table Name, Length
+
+      - name: 6. Enviar Lote para o Release no Repo PÚBLICO (com Retry)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          Start-Sleep -Seconds (Get-Random -Minimum 2 -Maximum 15)
+          $assets = (Get-ChildItem release_assets -File).FullName
+
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            gh release upload "$tag" @assets --repo "${{ github.repository }}" --clobber
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "[SUCESSO] Lote ${{ matrix.batch.id }} enviado para o Release $tag!"
+              exit 0
+            }
+            Write-Warning "Tentativa $attempt falhou. A aguardar antes de tentar novamente..."
+            Start-Sleep -Seconds (10 * $attempt)
+          }
+          Write-Error "Falha ao enviar ${{ matrix.batch.id }} após 4 tentativas."
+          exit 1
