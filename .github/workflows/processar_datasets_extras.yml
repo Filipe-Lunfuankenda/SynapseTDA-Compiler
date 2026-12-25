@@ -1,8 +1,8 @@
-name: Processador Multi-VM Datasets Extras (Windows)
+name: Processador Multi-VM Datasets Extras & Recuperação CHB-MIT (Windows)
 
 # Sem opções: é só clicar em "Run workflow".
-# Inclui filtro automático de tamanho para evitar timeouts de 6h em ficheiros gigantes,
-# usa 4 threads na VM (NUMBER_OF_PROCESSORS=6) e inclui CSVs biomédicos (ECG/EDA/RSP).
+# Inclui: recuperação CHB-MIT (004, 006, 007, 009, 010, 023 a 1/VM),
+# Siena, CAP, Sleep-EDF, EEGMMIDB, UCD, BBBD (BDF), VHDR, FIF/MEG, resting-state e CSVs biomédicos.
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ env:
 
 jobs:
   # =========================================================================
-  # JOB 1: Cria o Release, seleciona ficheiros leves/médios + CSVs e metadados
+  # JOB 1: Cria o Release, seleciona os ficheiros + metadados e gera matriz
   # =========================================================================
   setup_and_plan:
     name: Planear Lotes, Metadados & Criar Release Público
@@ -32,8 +32,8 @@ jobs:
           gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
           gh release create "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
-            --title "Datasets Extras Resultados ($RELEASE_TAG)" \
-            --notes "Processamento paralelo Multi-VM pelo SynapseTDA: Siena, CAP, Sleep-EDF, EEGMMIDB, UCD, BBBD (BDF), VHDR, FIF/MEG, resting-state e CSVs biomédicos."
+            --title "Datasets Extras + Recuperação CHB-MIT ($RELEASE_TAG)" \
+            --notes "Processamento paralelo Multi-VM pelo SynapseTDA: recuperação CHB-MIT, Siena, CAP, Sleep-EDF, EEGMMIDB, UCD, BBBD (BDF), VHDR, FIF/MEG, resting-state e CSVs biomédicos."
 
       - name: Construir Matriz de Lotes e Pacote de Metadados
         id: plan
@@ -56,15 +56,26 @@ jobs:
               return fetch(url).decode("utf-8", "replace")
 
           def s3_objects(bucket_url, prefix, max_keys=1000):
-              url = f"{bucket_url}?list-type=2&prefix={prefix}&max-keys={max_keys}"
-              root = ET.fromstring(fetch(url))
-              ns = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
               out = []
-              for e in root.findall("s:Contents", ns):
-                  k = e.find("s:Key", ns).text
-                  sz = int(e.find("s:Size", ns).text)
-                  out.append((k, sz))
+              token = None
+              ns = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
+              while True:
+                  url = f"{bucket_url}?list-type=2&prefix={prefix}&max-keys={max_keys}"
+                  if token:
+                      url += f"&continuation-token={urllib.parse.quote(token)}"
+                  root = ET.fromstring(fetch(url))
+                  for e in root.findall("s:Contents", ns):
+                      k = e.find("s:Key", ns).text
+                      sz = int(e.find("s:Size", ns).text)
+                      out.append((k, sz))
+                  trunc = root.find("s:IsTruncated", ns)
+                  if trunc is not None and trunc.text == "true":
+                      token = root.find("s:NextContinuationToken", ns).text
+                  else:
+                      break
               return out
+
+          import urllib.parse
 
           batches = []
           counters = defaultdict(int)
@@ -91,35 +102,62 @@ jobs:
                       raise
 
           # -----------------------------------------------------------------
-          # 1) SIENA — epilepsia adulta 512 Hz: escolher os 4 mais leves (<= 75 MB), 1/VM
+          # 0) RECUPERAÇÃO CHB-MIT (chb04, chb06, chb07, chb09, chb10, chb23)
+          #    Escolhe até 2 com crise + 1 normal por caso, ordenados do mais leve
+          #    para o mais pesado (<= 85 MB), rodando 1 ficheiro por VM!
+          # -----------------------------------------------------------------
+          chb_base = f"{PN}/chbmit/1.0.0"
+          add_meta("chbmit/RECORDS", f"{chb_base}/RECORDS")
+          add_meta("chbmit/RECORDS-WITH-SEIZURES", f"{chb_base}/RECORDS-WITH-SEIZURES")
+          chb_all = [l.strip() for l in fetch_text(f"{chb_base}/RECORDS").splitlines() if l.strip()]
+          chb_sz = set(l.strip() for l in fetch_text(f"{chb_base}/RECORDS-WITH-SEIZURES").splitlines() if l.strip())
+          chb_sizes = dict(s3_objects(PN, "chbmit/1.0.0/"))
+
+          target_cases = ["chb04", "chb06", "chb07", "chb09", "chb10", "chb23"]
+          chb_recup_files = []
+          for case in target_cases:
+              add_meta(f"chbmit/{case}-summary.txt", f"{chb_base}/{case}/{case}-summary.txt")
+              case_sz = [(r, chb_sizes.get(f"chbmit/1.0.0/{r}", 999999999))
+                         for r in chb_all if r.startswith(f"{case}/") and r in chb_sz]
+              case_norm = [(r, chb_sizes.get(f"chbmit/1.0.0/{r}", 999999999))
+                           for r in chb_all if r.startswith(f"{case}/") and r not in chb_sz]
+              case_sz_ok = sorted([x for x in case_sz if x[1] <= 85 * 1024 * 1024], key=lambda x: x[1])
+              if not case_sz_ok:
+                  case_sz_ok = sorted(case_sz, key=lambda x: x[1])
+              case_norm_ok = sorted([x for x in case_norm if x[1] <= 85 * 1024 * 1024], key=lambda x: x[1])
+              if not case_norm_ok:
+                  case_norm_ok = sorted(case_norm, key=lambda x: x[1])
+
+              picked = [r for r, _ in (case_sz_ok[:2] + case_norm_ok[:1])]
+              for r in picked:
+                  chb_recup_files.append({"url": f"{chb_base}/{r}", "name": r.split("/")[-1]})
+          chunked("chbmit_recup", chb_recup_files, 1)
+          print(f"[INFO] CHB-MIT Recuperação: {len(chb_recup_files)} ficheiros, 1/VM")
+
+          # -----------------------------------------------------------------
+          # 1) SIENA — epilepsia adulta 512 Hz: 4 mais leves (<= 75 MB), 1/VM
           # -----------------------------------------------------------------
           base = f"{PN}/siena-scalp-eeg/1.0.0"
           add_meta("siena/RECORDS", f"{base}/RECORDS", required=True)
           add_meta("siena/subject_info.csv", f"{base}/subject_info.csv")
           siena_objs = s3_objects(PN, "siena-scalp-eeg/1.0.0/")
-          siena_edfs = [(k, sz) for k, sz in siena_objs if k.endswith(".edf") and sz <= 75 * 1024 * 1024]
-          siena_edfs.sort(key=lambda x: x[1])
-          siena_sel = siena_edfs[:4]
-          for k, _ in siena_sel:
+          siena_edfs = sorted([(k, sz) for k, sz in siena_objs if k.endswith(".edf") and sz <= 75 * 1024 * 1024], key=lambda x: x[1])[:4]
+          for k, _ in siena_edfs:
               case = k.split("/")[2]
               add_meta(f"siena/{case}/Seizures-list-{case}.txt", f"{base}/{case}/Seizures-list-{case}.txt")
-          chunked("siena", [{"url": f"{PN}/{k}", "name": k.split("/")[-1]} for k, _ in siena_sel], 1)
-          print(f"[INFO] Siena: {len(siena_sel)} ficheiros (<=75 MB), 1/VM")
+          chunked("siena", [{"url": f"{PN}/{k}", "name": k.split("/")[-1]} for k, _ in siena_edfs], 1)
 
           # -----------------------------------------------------------------
-          # 2) CAP SLEEP — escolher os 4 mais leves (<= 80 MB), 1/VM
+          # 2) CAP SLEEP — 4 mais leves (<= 80 MB), 1/VM
           # -----------------------------------------------------------------
           base = f"{PN}/capslpdb/1.0.0"
           add_meta("cap/RECORDS", f"{base}/RECORDS", required=True)
           cap_objs = s3_objects(PN, "capslpdb/1.0.0/")
-          cap_edfs = [(k, sz) for k, sz in cap_objs if k.endswith(".edf") and sz <= 80 * 1024 * 1024]
-          cap_edfs.sort(key=lambda x: x[1])
-          cap_sel = cap_edfs[:4]
-          for k, _ in cap_sel:
+          cap_edfs = sorted([(k, sz) for k, sz in cap_objs if k.endswith(".edf") and sz <= 80 * 1024 * 1024], key=lambda x: x[1])[:4]
+          for k, _ in cap_edfs:
               fname = k.split("/")[-1]
               add_meta(f"cap/{fname[:-4]}.txt", f"{base}/{fname[:-4]}.txt")
-          chunked("cap", [{"url": f"{PN}/{k}", "name": k.split("/")[-1]} for k, _ in cap_sel], 1)
-          print(f"[INFO] CAP: {len(cap_sel)} ficheiros (<=80 MB), 1/VM")
+          chunked("cap", [{"url": f"{PN}/{k}", "name": k.split("/")[-1]} for k, _ in cap_edfs], 1)
 
           # -----------------------------------------------------------------
           # 3) SLEEP-EDF EXPANDED — 2 SC + 2 ST (<= 55 MB), 1/VM
@@ -137,7 +175,6 @@ jobs:
                   for h in hyp[:1]:
                       add_meta(f"sleep-edfx/{h.split('/')[-1]}", f"{PN}/{h}")
           chunked("sleepedf", sleep_files, 1)
-          print(f"[INFO] Sleep-EDF: {len(sleep_files)} ficheiros, 1/VM")
 
           # -----------------------------------------------------------------
           # 4) EEGMMIDB — BCI 64 canais: 2 sujeitos (14 ficheiros), 7/VM
@@ -147,7 +184,6 @@ jobs:
           add_meta("eegmmidb/RECORDS", f"{base}/RECORDS", required=True)
           sel = [r for r in records if r.split("/")[0] in {"S001", "S002"}][:14]
           chunked("eegmmidb", [{"url": f"{base}/{r}", "name": r.split("/")[-1]} for r in sel], 7)
-          print(f"[INFO] EEGMMIDB: {len(sel)} ficheiros, 7/VM")
 
           # -----------------------------------------------------------------
           # 5) UCD — Holter ECG (4 ficheiros, 2/VM) + PSG .rec->.edf (2 ficheiros <= 50 MB, 1/VM)
@@ -165,7 +201,6 @@ jobs:
               add_meta(f"ucd/{stem}_respevt.txt", f"{base}/{stem}_respevt.txt")
           chunked("ucd_ecg", [{"url": f"{base}/{r}", "name": r} for r in lifecard], 2)
           chunked("ucd_psg", [{"url": f"{base}/{r}", "name": r[:-4] + ".edf"} for r in recs], 1)
-          print(f"[INFO] UCD: {len(lifecard)} Holter ECG + {len(recs)} PSG")
 
           # -----------------------------------------------------------------
           # 6) BBBD — BDF BioSemi 64 canais 128 Hz: 4 sujeitos x 2 = 8 ficheiros, 4/VM
@@ -186,7 +221,6 @@ jobs:
               except Exception as e:
                   print(f"[AVISO] BBBD {sub}: {e}")
           chunked("bbbd_bdf", bdf_files, 4)
-          print(f"[INFO] BBBD BDF: {len(bdf_files)} ficheiros, 4/VM")
 
           # -----------------------------------------------------------------
           # 7) VHDR BrainVision ds007615 — 4 sujeitos, 1 sujeito/VM
@@ -201,7 +235,6 @@ jobs:
                       name = f"{sub}_{task}_eeg.{ext}"
                       files.append({"url": f"{ON}/ds007615/{sub}/eeg/{name}", "name": name})
               add_batch("vhdr", files)
-          print("[INFO] VHDR ds007615: 4 sujeitos, 1/VM")
 
           # -----------------------------------------------------------------
           # 8) FIF/MEG ds000248 — audiovisual + sala vazia: 1 VM
@@ -234,7 +267,6 @@ jobs:
           ]
           meta["csv_biomedicos/RECORDS"] = "\n".join(c["name"] for c in csv_records).encode()
           add_batch("csv_biomedicos", csv_records)
-          print(f"[INFO] CSVs Biomédicos: {len(csv_records)} ficheiros, 1 VM")
 
           if len(batches) > 256:
               raise SystemExit(f"Demasiados lotes ({len(batches)} > 256).")
@@ -367,10 +399,9 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           Start-Sleep -Seconds (Get-Random -Minimum 2 -Maximum 15)
-          $assets = (Get-ChildItem release_assets -File).FullName
 
           for ($attempt = 1; $attempt -le 4; $attempt++) {
-            gh release upload "$tag" @assets --repo "${{ github.repository }}" --clobber
+            gh release upload "$tag" release_assets\* --repo "${{ github.repository }}" --clobber
             if ($LASTEXITCODE -eq 0) {
               Write-Host "[SUCESSO] Lote ${{ matrix.batch.id }} enviado para o Release $tag!"
               exit 0
